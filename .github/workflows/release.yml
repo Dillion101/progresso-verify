@@ -27,4 +27,6 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Built by this workflow from the tagged source. Check a download against SHA256SUMS, or build it yourself with: go install github.com/Dillion101/progresso-verify/cmd/progresso-verify@${GITHUB_REF_NAME}"
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" \
+            --notes "Built by this workflow from the tagged source. Check a download against SHA256SUMS, or build it yourself: go install github.com/Dillion101/progresso-verify/cmd/progresso-verify@${GITHUB_REF_NAME}"
