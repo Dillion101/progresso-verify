@@ -32,7 +32,19 @@ The school's administrator downloads, from Settings, Records integrity:
   record's values, so each seal can be recomputed)
 
 The public key is published by Progresso at `/api/v1/public/records/key` on its
-address. Keep a copy: it never changes, so a different key later is a warning sign.
+address. Keep a copy of the **first** key you are given and always check with it.
+
+If Progresso ever changes its key, the proof carries a *key change*: a statement signed
+by both the old key and the new one and witnessed like a checkpoint. The checker follows
+each key change from the key you gave and reports it. A key change that is a
+**revocation** (the old key may have leaked) means checkpoints signed by the old key
+count only if a time-stamp authority stamped them before the revocation. A different
+key with no key change from yours is refused.
+
+If Progresso ever restores a backup, the checkpoint after it **declares the restore**:
+which checkpoints were lost and when. The checker says so in plain words
+("DECLARED RESTORE") instead of reporting a rewritten history; a seal you hold from
+the lost window still fails, so a restore can be declared but never hidden.
 
 ```
 progresso-verify -key PUBLIC_KEY records-proof.json
@@ -45,7 +57,7 @@ Useful extras:
 |---|---|
 | `-expect "Seal 4812 · 3fa9c1d2e8b07a64"` | A seal printed on a receipt or report card, or the fingerprint on a termly statement. Proves the records up to it were never rewritten. Give it as often as you like. |
 | `-previous old-proof.json` | Last year's proof: everything it showed must still be in the chain. |
-| `-bucket URL` | Progresso's public seals bucket: the checkpoints are fetched from there and compared, so Progresso cannot show you a different history from everyone else. |
+| `-bucket URL` | Progresso's public seals bucket: the checkpoints and key changes are fetched from there and compared, so Progresso cannot show you a different history from everyone else, nor hide a key change. For newer checkpoints the published leaf list also shows every school has one leaf. Where the bucket lets anyone list object versions, each object must have one. |
 | `-btc-headers headers.json` | Bitcoin block headers you looked up yourself (`{"871234": "MERKLE_ROOT_HEX"}`). Without them a Bitcoin proof is not counted. |
 | `-roots roots.pem` | Time-stamp authority roots to trust instead of the system's. |
 | `-min-witnesses N` | How many distinct witnesses the checkpoint needs (default 2). |

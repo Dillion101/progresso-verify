@@ -269,8 +269,14 @@ func TestParsePin_PrintedForms(t *testing.T) {
 			t.Fatalf("%q must be refused", s)
 		}
 	}
+	// Change the first digit to another hexadecimal digit (flipping a bit
+	// can leave the hexadecimal alphabet).
 	wrong := []byte(full[:16])
-	wrong[0] ^= 1
+	if wrong[0] == '0' {
+		wrong[0] = '1'
+	} else {
+		wrong[0] = '0'
+	}
 	p, err := seal.ParsePin("Seal 4 · " + string(wrong))
 	if err != nil {
 		t.Fatal(err)

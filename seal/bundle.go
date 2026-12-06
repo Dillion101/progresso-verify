@@ -17,8 +17,9 @@ import (
 
 // BundleVersion is the proof bundle format. Version 2 added the school's
 // earlier checkpoints (History) and the neighbouring leaves that show the
-// school has one leaf per checkpoint. Version 1 bundles are still read.
-const BundleVersion = 2
+// school has one leaf per checkpoint; version 3 the key changes. Versions 1
+// and 2 are still read.
+const BundleVersion = 3
 
 // Bundle is everything a school or its auditor needs to check, without
 // Progresso, that its records' seals are intact up to a timestamped
@@ -50,12 +51,35 @@ type Bundle struct {
 	// last of every UTC day its head moved, and every one of the last seven
 	// days in which it moved. Each must agree with the chain.
 	History []BundleCheckpoint `json:"history,omitempty"`
+	// KeyChanges are every key change since the first checkpoint key, in
+	// order (version 3). The auditor gives the first key; each change is
+	// signed by the key before it and the key after.
+	KeyChanges []BundleKeyChange `json:"key_changes,omitempty"`
 }
 
-// Neighbour is a leaf next to the school's, with its inclusion proof.
+// BundleKeyChange is a signed key change and its witnesses' receipts.
+type BundleKeyChange struct {
+	Note    string         `json:"note"`
+	Anchors []BundleAnchor `json:"anchors"`
+}
+
+// Neighbour is a leaf next to the school's, with its inclusion proof. In a
+// v1 checkpoint it names the head; in a v2 one only its key and inner hash,
+// so no other school is named.
 type Neighbour struct {
 	Head  Head     `json:"head"`
+	Key   []byte   `json:"key,omitempty"`
+	Inner []byte   `json:"inner,omitempty"`
 	Proof [][]byte `json:"proof"`
+}
+
+// NeighbourOf is the neighbour entry for head in a checkpoint of the given
+// leaf version.
+func NeighbourOf(head Head, proof [][]byte, version int) *Neighbour {
+	if version == 2 {
+		return &Neighbour{Key: SchoolKey(head.School), Inner: HeadInner(head), Proof: proof}
+	}
+	return &Neighbour{Head: head, Proof: proof}
 }
 
 // BundleCheckpoint is an earlier checkpoint and the school's place in it.
@@ -159,6 +183,17 @@ type Report struct {
 	Gaps      []string
 	Semantics SemanticReport
 	Warnings  []string
+	// KeyChanges are the key changes followed, and Restores the restores
+	// Progresso declared (checkpoints and seals lost, in plain words).
+	KeyChanges []KeyChangeResult
+	Restores   []string
+}
+
+// KeyChangeResult is a key change that checked out, and who witnessed it.
+type KeyChangeResult struct {
+	Change    KeyChange
+	Note      string
+	Witnesses []string
 }
 
 // OK reports a bundle that fully checks out: witnessed, with its history
@@ -191,6 +226,8 @@ type VerifyOptions struct {
 	// MinWitnesses is how many distinct witnesses the main checkpoint needs
 	// (0 means DefaultMinWitnesses).
 	MinWitnesses int
+
+	keyring *Keyring
 }
 
 // ErrNoKey means Verify was not given the checkpoint key.
@@ -271,15 +308,40 @@ func Verify(b Bundle, opts VerifyOptions) (Report, error) {
 	switch b.Version {
 	case 1:
 		r.Warnings = append(r.Warnings, "this is a version 1 bundle: earlier checkpoints are not in it, so the history before its checkpoint is not checked, nor that the school has one leaf in it")
-	case BundleVersion:
+	case 2, BundleVersion:
 	default:
 		return r, fmt.Errorf("bundle version %d is not supported", b.Version)
 	}
 	if opts.PublicKey == "" {
 		return r, ErrNoKey
 	}
-	if b.PublicKey != "" && b.PublicKey != opts.PublicKey {
-		return r, fmt.Errorf("the bundle's checkpoint key is not the key you gave")
+	if b.Version < 3 && len(b.KeyChanges) > 0 {
+		return r, fmt.Errorf("a version %d bundle has no key changes", b.Version)
+	}
+	notes := make([]string, len(b.KeyChanges))
+	for i, k := range b.KeyChanges {
+		notes[i] = k.Note
+	}
+	ring, changes, err := NewKeyring(opts.PublicKey, notes)
+	if err != nil {
+		return r, err
+	}
+	for i, k := range changes {
+		kr := KeyChangeResult{Change: k, Note: b.KeyChanges[i].Note}
+		digest := Digest([]byte(b.KeyChanges[i].Note))
+		for _, a := range b.KeyChanges[i].Anchors {
+			if ar := checkAnchor(a, digest, k.Time, opts); ar.Witness != "" {
+				kr.Witnesses = append(kr.Witnesses, ar.Witness)
+			}
+		}
+		if len(kr.Witnesses) == 0 {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("the key change to %s (from checkpoint %d) has no outside witness", k.New, k.From))
+		}
+		r.KeyChanges = append(r.KeyChanges, kr)
+	}
+	opts.keyring = ring
+	if b.PublicKey != "" && !ring.Has(b.PublicKey) {
+		return r, fmt.Errorf("the bundle's checkpoint key is not the key you gave, nor one it was changed to")
 	}
 	r.School = b.School
 	if len(b.Entries) == 0 {
@@ -349,6 +411,21 @@ func Verify(b Bundle, opts VerifyOptions) (Report, error) {
 	}
 	all := append(append([]CheckpointResult{}, r.History...), main)
 	for i := 1; i < len(all); i++ {
+		if rs := all[i].Checkpoint.Restored; rs != nil {
+			// A declared restore links to the checkpoint it went back to,
+			// which the bundle must hold, and nothing may have been kept from
+			// the lost range.
+			if all[i-1].Checkpoint.ID != rs.From {
+				return r, fmt.Errorf("checkpoint %d declares a restore from checkpoint %d, which is not the checkpoint before it in the bundle", all[i].Checkpoint.ID, rs.From)
+			}
+			d := Digest([]byte(all[i-1].Note))
+			if !bytes.Equal(all[i].Checkpoint.Previous, d[:]) {
+				return r, fmt.Errorf("checkpoint %d does not link to checkpoint %d it declares it was restored from", all[i].Checkpoint.ID, rs.From)
+			}
+			r.Links++
+			r.Restores = append(r.Restores, restoreText(all[i].Checkpoint))
+			continue
+		}
 		if all[i].Checkpoint.ID != all[i-1].Checkpoint.ID+1 {
 			continue
 		}
@@ -397,6 +474,15 @@ func historyGaps(entries []Entry, cps []CheckpointResult) []string {
 	return out
 }
 
+// restoreText says a declared restore in plain words.
+func restoreText(c Checkpoint) string {
+	rs := c.Restored
+	if rs.Lost == rs.From {
+		return fmt.Sprintf("Progresso restored a backup on %s, back to checkpoint %d; nothing after it had been checkpointed, so nothing was lost", c.Time.UTC().Format("2 January 2006"), rs.From)
+	}
+	return fmt.Sprintf("Progresso restored a backup on %s, back to checkpoint %d: checkpoints %d to %d, and every change they covered, were lost, as Progresso declared. A seal you hold from that time will not match", c.Time.UTC().Format("2 January 2006"), rs.From, rs.From+1, rs.Lost)
+}
+
 // checkpointID reads a note's id for a message, without trusting it.
 func checkpointID(note string) int64 {
 	for _, line := range strings.Split(note, "\n") {
@@ -412,12 +498,21 @@ func checkpointID(note string) int64 {
 // inclusion, the neighbours (unique) and the receipts.
 func openCheckpoint(school uuid.UUID, note string, head Head, idx int64, proof [][]byte, left, right *Neighbour, anchors []BundleAnchor, unique bool, opts VerifyOptions) (CheckpointResult, error) {
 	res := CheckpointResult{Note: note, HeadIndex: idx, Head: head, Left: left, Right: right}
-	cp, err := OpenCheckpoint([]byte(note), opts.PublicKey)
+	key, revoked := opts.PublicKey, (*time.Time)(nil)
+	if opts.keyring != nil {
+		key, revoked = opts.keyring.For(checkpointID(note))
+	}
+	cp, err := OpenCheckpoint([]byte(note), key)
 	if err != nil {
 		return res, err
 	}
+	if opts.keyring != nil {
+		if k, _ := opts.keyring.For(cp.ID); k != key {
+			return res, fmt.Errorf("checkpoint %d is signed with a key that was not in use for it", cp.ID)
+		}
+	}
 	res.Checkpoint = cp
-	if err := CheckInclusion(head, idx, cp.Size, cp.Root, proof); err != nil {
+	if err := CheckInclusionFor(head, idx, cp.Size, cp.Root, proof, cp.LeafVersion()); err != nil {
 		return res, err
 	}
 	if unique {
@@ -442,12 +537,27 @@ func openCheckpoint(school uuid.UUID, note string, head Head, idx int64, proof [
 	if unconfirmed && !seen[witnessBitcoin] {
 		res.Unconfirmed = 1
 	}
+	// A checkpoint signed by a key revoked later counts only if a time-stamp
+	// authority fixed it in time before the revocation: after it, whoever
+	// leaked the key could have signed anything.
+	if revoked != nil {
+		before := false
+		for _, ar := range res.Anchors {
+			before = before || (ar.Kind == anchor.KindRFC3161 && ar.Witness != "" && ar.Time.Before(*revoked))
+		}
+		if !before {
+			return res, fmt.Errorf("checkpoint %d is signed with a key revoked on %s, and no time-stamp shows it was signed before then", cp.ID, revoked.UTC().Format(time.RFC3339))
+		}
+	}
 	return res, nil
 }
 
 // checkUnique proves the school has one leaf: the leaves either side are
 // in the tree and their schools sort strictly before and after it.
 func checkUnique(school uuid.UUID, idx int64, cp Checkpoint, left, right *Neighbour) error {
+	if cp.LeafVersion() == 2 {
+		return checkUniqueV2(school, idx, cp, left, right)
+	}
 	if idx > 0 {
 		if left == nil {
 			return fmt.Errorf("the leaf before the school's is missing, so the tree could hold a second leaf for it")
@@ -553,4 +663,44 @@ func reversed(b []byte) []byte {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out
+}
+
+// checkUniqueV2 is checkUnique for v2 leaves: the neighbours' keys sort
+// strictly before and after the school's key.
+func checkUniqueV2(school uuid.UUID, idx int64, cp Checkpoint, left, right *Neighbour) error {
+	mine := SchoolKey(school)
+	side := func(n *Neighbour, at int64, name string, before bool) error {
+		if len(n.Key) != sha256.Size || len(n.Inner) != sha256.Size {
+			return fmt.Errorf("the leaf %s the school's has no key and inner hash", name)
+		}
+		c := bytes.Compare(n.Key, mine)
+		if (before && c >= 0) || (!before && c <= 0) {
+			return fmt.Errorf("the leaf %s the school's does not sort %s it: the tree is not one leaf per school", name, name)
+		}
+		if err := checkLeafInclusion(append(append([]byte{}, n.Key...), n.Inner...), at, cp.Size, cp.Root, n.Proof); err != nil {
+			return fmt.Errorf("the leaf %s the school's: %w", name, err)
+		}
+		return nil
+	}
+	if idx > 0 {
+		if left == nil {
+			return fmt.Errorf("the leaf before the school's is missing, so the tree could hold a second leaf for it")
+		}
+		if err := side(left, idx-1, "before", true); err != nil {
+			return err
+		}
+	} else if left != nil {
+		return fmt.Errorf("the school's leaf is the first, yet a leaf before it is given")
+	}
+	if idx < cp.Size-1 {
+		if right == nil {
+			return fmt.Errorf("the leaf after the school's is missing, so the tree could hold a second leaf for it")
+		}
+		if err := side(right, idx+1, "after", false); err != nil {
+			return err
+		}
+	} else if right != nil {
+		return fmt.Errorf("the school's leaf is the last, yet a leaf after it is given")
+	}
+	return nil
 }

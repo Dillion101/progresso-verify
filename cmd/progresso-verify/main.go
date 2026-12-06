@@ -12,9 +12,11 @@
 //
 // Options:
 //
-//	-key PUBLIC_KEY      the checkpoint public key, as Progresso publishes it
-//	                     (GET /api/v1/public/records/key and its documentation).
+//	-key PUBLIC_KEY      the first checkpoint public key, as Progresso published
+//	                     it (GET /api/v1/public/records/key and its documentation).
 //	                     Required: a key read from the bundle itself proves nothing.
+//	                     A later key counts only through the key changes in the
+//	                     bundle, each signed by the key before it.
 //	-roots FILE          PEM file of trusted time-stamp authority roots
 //	                     (default: the system's roots).
 //	-btc-headers FILE    JSON of Bitcoin block headers from your own node or a
@@ -34,10 +36,13 @@
 //	                     the new chain.
 //	-records FILE        a records export (ZIP): every record's fingerprints are
 //	                     recomputed and compared with its latest seal.
-//	-bucket URL          the public seals bucket: each checkpoint note must be
-//	                     the one published there, and the published leaf list
-//	                     must give the checkpoint's root and hold the school's
-//	                     leaf where the proof says.
+//	-bucket URL          the public seals bucket: each checkpoint note and key
+//	                     change must be the one published there, no key change
+//	                     may be left out, each must have one version where the
+//	                     bucket lets anyone list versions, and the published
+//	                     leaf list must give the checkpoint's root and hold the
+//	                     school's leaf where the proof says (for newer
+//	                     checkpoints, once in the whole tree).
 //
 // Exit status: 0 everything checks out; 1 a check failed; 2 usage error;
 // 3 nothing failed, but something cannot be confirmed (for example Bitcoin
@@ -50,6 +55,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -287,7 +293,22 @@ func printReport(out io.Writer, rep seal.Report, pins []seal.Pin, semantics bool
 	for _, p := range pins {
 		sayf(out, "Seal %d is still the one you hold.\n", p.Seq)
 	}
-	sayf(out, "Checkpoint %d (%s) is signed with your key and holds the school's last seal, once.\n",
+	for _, k := range rep.KeyChanges {
+		kind := "rotated"
+		if k.Change.Revoked != nil {
+			kind = fmt.Sprintf("revoked from %s (the old key may have leaked; its checkpoints count only if time-stamped before then)", k.Change.Revoked.Format(time.RFC3339))
+		}
+		w := strings.Join(k.Witnesses, ", ")
+		if w == "" {
+			w = "NOT WITNESSED"
+		}
+		sayf(out, "Key change on %s: %s; checkpoints from %d are signed with %s. Signed by both keys; witnesses: %s.\n",
+			k.Change.Time.Format(time.RFC3339), kind, k.Change.From, k.Change.New, w)
+	}
+	for _, r := range rep.Restores {
+		say(out, "DECLARED RESTORE:", r+".")
+	}
+	sayf(out, "Checkpoint %d (%s) is signed with your key (or one it was changed to) and holds the school's last seal, once.\n",
 		rep.Main.Checkpoint.ID, rep.Main.Checkpoint.Time.Format(time.RFC3339))
 	d := seal.Digest([]byte(rep.Main.Note))
 	say(out, "Checkpoint digest:", hex.EncodeToString(d[:]))
@@ -437,6 +458,35 @@ func fetch(ctx context.Context, url string) ([]byte, error) {
 // checkBucket compares every checkpoint in a report with what the public
 // bucket holds.
 func checkBucket(ctx context.Context, out io.Writer, base string, rep seal.Report, res *outcome) {
+	versions := &versionCheck{base: base}
+	notes := make([]string, len(rep.KeyChanges))
+	for i, k := range rep.KeyChanges {
+		notes[i] = k.Note
+	}
+	for i, n := range notes {
+		key := fmt.Sprintf("key-changes/%04d.note", i+1)
+		got, err := fetch(ctx, base+"/"+key)
+		switch {
+		case err != nil:
+			sayf(out, "CANNOT CONFIRM: key change %d: %v\n", i+1, err)
+			res.unconfirm()
+		case string(got) != n:
+			sayf(out, "FAILED: key change %d in the bucket is not the one in the bundle\n", i+1)
+			res.fail()
+		default:
+			sayf(out, "Key change %d: the bucket's is the same.\n", i+1)
+			versions.check(ctx, out, key, res)
+		}
+	}
+	next := fmt.Sprintf("%s/key-changes/%04d.note", base, len(notes)+1)
+	switch _, err := fetch(ctx, next); {
+	case err == nil:
+		sayf(out, "FAILED: the bucket holds key change %d, which the bundle leaves out: a revoked key could be hiding\n", len(notes)+1)
+		res.fail()
+	case !errors.Is(err, errNotPublished):
+		sayf(out, "CANNOT CONFIRM that no key change is left out: %v\n", err)
+		res.unconfirm()
+	}
 	for _, c := range append(append([]seal.CheckpointResult{}, rep.History...), rep.Main) {
 		id := c.Checkpoint.ID
 		noteURL := fmt.Sprintf("%s/checkpoints/%08d.note", base, id)
@@ -463,10 +513,92 @@ func checkBucket(ctx context.Context, out io.Writer, base string, rep seal.Repor
 			continue
 		}
 		sayf(out, "Checkpoint %d: the bucket's note is the same, and its %d published leaves give its root and hold the school's leaf.\n", id, c.Checkpoint.Size)
+		versions.check(ctx, out, fmt.Sprintf("checkpoints/%08d.note", id), res)
+	}
+	versions.done(out)
+}
+
+// versionCheck asks the bucket for every version of an object. Object Lock
+// in compliance mode already forbids replacing one, so a bucket that does
+// not let anyone list versions is noted, not failed.
+type versionCheck struct {
+	base    string
+	refused bool
+	checked int
+}
+
+type listVersions struct {
+	Versions []struct {
+		Key string `xml:"Key"`
+	} `xml:"Version"`
+	Deletes []struct {
+		Key string `xml:"Key"`
+	} `xml:"DeleteMarker"`
+}
+
+func (v *versionCheck) check(ctx context.Context, out io.Writer, key string, res *outcome) {
+	if v.refused {
+		return
+	}
+	raw, err := fetch(ctx, v.base+"/?versions&prefix="+key)
+	if err != nil {
+		v.refused = true
+		return
+	}
+	var l listVersions
+	if err := xml.Unmarshal(raw, &l); err != nil {
+		v.refused = true
+		return
+	}
+	n, dels := 0, 0
+	for _, x := range l.Versions {
+		if x.Key == key {
+			n++
+		}
+	}
+	for _, x := range l.Deletes {
+		if x.Key == key {
+			dels++
+		}
+	}
+	if n != 1 || dels != 0 {
+		sayf(out, "FAILED: %s has %d versions and %d deletions in the bucket: it was replaced after it was published\n", key, n, dels)
+		res.fail()
+		return
+	}
+	v.checked++
+}
+
+func (v *versionCheck) done(out io.Writer) {
+	if v.refused {
+		say(out, "Note: the bucket does not let anyone list object versions, so each object's single version was not checked; its write-once lock forbids replacing them.")
+		return
+	}
+	if v.checked > 0 {
+		sayf(out, "Each of the %d objects checked has one version in the bucket.\n", v.checked)
 	}
 }
 
 func checkLeaves(raw []byte, c seal.CheckpointResult) error {
+	if c.Checkpoint.LeafVersion() == 2 {
+		var list []seal.PublishedLeaf
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return fmt.Errorf("not a list of leaf keys and hashes: %w", err)
+		}
+		if err := seal.CheckPublishedLeaves(list, c.Checkpoint, c.Head, c.HeadIndex); err != nil {
+			return err
+		}
+		for _, n := range []struct {
+			nb  *seal.Neighbour
+			at  int64
+			who string
+		}{{c.Left, c.HeadIndex - 1, "before"}, {c.Right, c.HeadIndex + 1, "after"}} {
+			if n.nb != nil && (list[n.at].Key != hex.EncodeToString(n.nb.Key) || list[n.at].Inner != hex.EncodeToString(n.nb.Inner)) {
+				return fmt.Errorf("the leaf %s the school's is not the one in the bundle", n.who)
+			}
+		}
+		return nil
+	}
 	var list []string
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return fmt.Errorf("not a list of leaf hashes: %w", err)

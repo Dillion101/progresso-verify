@@ -83,7 +83,7 @@ func roots(t *testing.T, w *sealtest.World) string {
 func verify(t *testing.T, w *sealtest.World, args ...string) (int, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := run(append([]string{"-key", w.Public, "-roots", roots(t, w)}, args...), &out, &errOut)
+	code := run(append([]string{"-key", w.First, "-roots", roots(t, w)}, args...), &out, &errOut)
 	return code, out.String() + errOut.String()
 }
 
@@ -277,8 +277,7 @@ func published(t *testing.T, cps ...*sealtest.Made) map[string][]byte {
 	out := map[string][]byte{}
 	for _, m := range cps {
 		out[fmt.Sprintf("checkpoints/%08d.note", m.ID)] = []byte(m.Note)
-		raw, _ := json.Marshal(sealtest.LeafList(m))
-		out[fmt.Sprintf("leaves/%08d.json", m.ID)] = raw
+		out[fmt.Sprintf("leaves/%08d.json", m.ID)] = sealtest.LeafJSON(m)
 	}
 	return out
 }
@@ -371,5 +370,80 @@ func TestRun_Records(t *testing.T) {
 	records[1].Integrity[1] = str("closed")
 	if code, out := verify(t, w, "-records", export(records)); code != exitFailed || !strings.Contains(out, "RECORD PROBLEM: terms t2 "+seal.RecordChanged) {
 		t.Fatalf("changed record: code %d\n%s", code, out)
+	}
+}
+
+// versioned serves a bucket that also answers version listings, with
+// versions[key] versions of each object.
+func versioned(t *testing.T, objects map[string][]byte, versions map[string]int) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.URL.Query()["versions"]; ok {
+			key := r.URL.Query().Get("prefix")
+			n := versions[key]
+			if n == 0 {
+				n = 1
+			}
+			_, _ = fmt.Fprint(w, "<ListVersionsResult>")
+			for i := 0; i < n; i++ {
+				_, _ = fmt.Fprintf(w, "<Version><Key>%s</Key></Version>", key)
+			}
+			_, _ = fmt.Fprint(w, "</ListVersionsResult>")
+			return
+		}
+		b, ok := objects[strings.TrimPrefix(r.URL.Path, "/")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestRun_GoLive(t *testing.T) {
+	w, err := sealtest.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Leaves = 2
+	var cps []*sealtest.Made
+	for i := 1; i <= 3; i++ {
+		w.AddCreated(2)
+		m, err := w.Checkpoint(sealtest.Start.Add(time.Duration(i)*time.Hour), int64(2*i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cps = append(cps, m)
+	}
+	if _, err := w.RotateKey(8, sealtest.Start.Add(3*time.Hour+30*time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	w.Restore(cps[2])
+	w.AddCreated(1)
+	m, err := w.Checkpoint(sealtest.Start.Add(4*time.Hour), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cps = append(cps, m)
+	path := write(t, "proof.json", mustBundle(t, w, m, cps[0], cps[1], cps[2]))
+	objs := published(t, cps...)
+	objs["key-changes/0001.note"] = []byte(w.KeyChanges[0].Note)
+
+	code, out := verify(t, w, "-bucket", versioned(t, objs, nil), path)
+	if code != exitOK || !strings.Contains(out, "Key change on") || !strings.Contains(out, "DECLARED RESTORE") ||
+		!strings.Contains(out, "Key change 1: the bucket's is the same") || !strings.Contains(out, "Each of the 5 objects checked has one version") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	if code, out := verify(t, w, "-bucket", versioned(t, objs, map[string]int{"checkpoints/00000002.note": 2}), path); code != exitFailed || !strings.Contains(out, "has 2 versions") {
+		t.Fatalf("replaced object: code %d\n%s", code, out)
+	}
+	if code, out := verify(t, w, "-bucket", bucket(t, objs), path); code != exitOK || !strings.Contains(out, "does not let anyone list object versions") {
+		t.Fatalf("no listing: code %d\n%s", code, out)
+	}
+	objs["key-changes/0002.note"] = []byte("hidden")
+	if code, out := verify(t, w, "-bucket", bucket(t, objs), path); code != exitFailed || !strings.Contains(out, "which the bundle leaves out") {
+		t.Fatalf("hidden key change: code %d\n%s", code, out)
 	}
 }
