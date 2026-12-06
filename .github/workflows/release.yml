@@ -1,0 +1,30 @@
+name: release
+# A tag v* builds the checker for every common system, with a SHA-256 list,
+# and publishes them as a GitHub release built from this exact source.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - name: Build
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os=${target%/*}; arch=${target#*/}; ext=""; [ "$os" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=true -ldflags="-s -w" \
+              -o "dist/progresso-verify-${GITHUB_REF_NAME}-${os}-${arch}${ext}" ./cmd/progresso-verify
+          done
+          cd dist && sha256sum * > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Built by this workflow from the tagged source. Check a download against SHA256SUMS, or build it yourself with: go install github.com/Dillion101/progresso-verify/cmd/progresso-verify@${GITHUB_REF_NAME}"
