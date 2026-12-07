@@ -34,9 +34,6 @@ The school's administrator downloads, from Settings, Records integrity:
 The public key is published by Progresso at `/api/v1/public/records/key` on its
 address. Keep a copy of the **first** key you are given and always check with it.
 
-> **Release note:** checking key changes and declared restores (the next two
-> paragraphs) comes in the next release; v0.1.1 checks everything else here.
-
 If Progresso ever changes its key, the proof carries a *key change*: a statement signed
 by both the old key and the new one and witnessed like a checkpoint. The checker follows
 each key change from the key you gave and reports it. A key change that is a
